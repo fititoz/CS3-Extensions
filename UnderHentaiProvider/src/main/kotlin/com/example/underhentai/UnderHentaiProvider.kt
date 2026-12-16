@@ -3,6 +3,7 @@ package com.example.underhentai
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import org.jsoup.nodes.Element
+import java.net.URLEncoder
 
 class UnderHentaiProvider : MainAPI() {
 
@@ -25,7 +26,11 @@ class UnderHentaiProvider : MainAPI() {
         val anchor = this.selectFirst("a[href]") ?: return null
         val title = this.selectFirst("h3")?.text()?.trim() ?: return null
         if (title.isEmpty()) return null
-        val href = fixUrl(anchor.attr("href"))
+        // La grilla incluye tarjetas publicitarias (p. ej. landing.hentaipros.com):
+        // los enlaces reales son relativos o apuntan a underhentai.net
+        val rawHref = anchor.attr("href")
+        if (rawHref.startsWith("http") && !rawHref.contains("underhentai.net")) return null
+        val href = fixUrl(rawHref)
         val img = this.selectFirst("img")
         val poster = img?.attr("src")?.ifEmpty { img.attr("srcset").substringBefore(" ") }?.ifEmpty { img.attr("data-src") }
 
@@ -35,32 +40,52 @@ class UnderHentaiProvider : MainAPI() {
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val url = "${request.data}$page/"
+        // Releases (/releases/<año>/) y Top (/top/week/) no tienen paginación real
+        // /page/N/: cualquier número redirige siempre a la misma página, por lo que
+        // se cargan una única vez y sin página siguiente.
+        val isReleases = request.data.contains("/releases/")
+        val isTop = request.data.contains("/top/")
+        val url = when {
+            isReleases -> "$mainUrl/releases/"
+            isTop -> "$mainUrl/top/"
+            else -> "${request.data}$page/"
+        }
         val doc = app.get(url).document
 
         val home = doc.select("article.post-card").mapNotNull { it.toSearchResponse() }
+
+        // El enlace "siguiente" (.next.page-numbers) no tiene texto (es un icono)
+        val hasNext = !isReleases && !isTop && (
+            doc.selectFirst("a.next.page-numbers") != null ||
+                doc.select("a[href*='/page/']").any {
+                    it.text().contains("Next", ignoreCase = true) || it.text().contains("»")
+                }
+            )
 
         return newHomePageResponse(
             list = HomePageList(
                 name = request.name,
                 list = home
             ),
-            hasNext = doc.select("a[href*='/page/']").any {
-                it.text().contains("Next", ignoreCase = true) || it.text().contains("»")
-            }
+            hasNext = hasNext
         )
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        // WordPress standard search: /?s=query
-        val doc = app.get("$mainUrl/?s=$query").document
+        // WordPress standard search: /?s=query (codificar espacios y caracteres especiales)
+        val encodedQuery = URLEncoder.encode(query, "UTF-8")
+        val doc = app.get("$mainUrl/?s=$encodedQuery").document
         return doc.select("article.post-card").mapNotNull { it.toSearchResponse() }
     }
 
     override suspend fun load(url: String): LoadResponse {
         val doc = app.get(url).document
 
-        val title = doc.selectFirst("h2.text-truncate-2")?.text()?.trim() ?: ""
+        // El título está en un <h1 class="text-truncate-2"> (antes era h2)
+        val title = doc.selectFirst("h1.text-truncate-2")?.text()?.trim()
+            ?: doc.selectFirst("h1")?.text()?.trim()
+            ?: doc.selectFirst("h2.text-truncate-2")?.text()?.trim()
+            ?: ""
         val poster = doc.selectFirst("aside.post-sidebar a.glightbox")?.attr("href")?.ifEmpty { null }
             ?: doc.selectFirst("aside.post-sidebar img")?.attr("src")
         val description = doc.selectFirst("div.row-desc p")?.text()?.trim()
@@ -84,12 +109,15 @@ class UnderHentaiProvider : MainAPI() {
             for (a in watchLinks) {
                 val href = fixUrl(a.attr("href"))
 
-                // Detectar subtítulos desde .variant-meta (hermano anterior de .variant-actions)
-                // Estructura: .variant-header -> .variant-meta -> .variant-actions -> .variant-header...
-                // actions.previousElementSibling() devuelve el .variant-header SIGUIENTE
-                // Necesitamos ir dos hermanos atrás para llegar a .variant-meta
+                // Detectar subtítulos desde .variant-meta.
+                // Estructura por variante: .variant-header -> .variant-meta -> .variant-actions
+                // .variant-meta es el hermano anterior INMEDIATO de .variant-actions
+                // (ir dos hermanos atrás cae en .variant-header, sin .meta-item: todo salía RAW)
                 val actions = a.closest(".variant-actions")
-                val meta = actions?.previousElementSibling()?.previousElementSibling()
+                var meta = actions?.previousElementSibling()
+                while (meta != null && !meta.hasClass("variant-meta")) {
+                    meta = meta.previousElementSibling()
+                }
 
                 val subsItem = meta?.select(".meta-item")?.find { it.text().contains("Subs", ignoreCase = true) }
                 val subsValue = subsItem?.selectFirst(".meta-value, span")?.text()?.trim() ?: ""
@@ -131,29 +159,35 @@ class UnderHentaiProvider : MainAPI() {
     ): Boolean {
         val doc = app.get(data, referer = mainUrl).document
 
-        // 1. Buscar iframe en el tabpanel activo (ZoPlayer, LuluStream, KrakenFiles, etc.)
-        // Estructura: <div class="tabpanel"> <iframe src="..."> </div>
-        doc.select("div.tabpanel iframe").forEach { iframe ->
+        // URLs de iframe sin duplicar (el paso 2 solía repetir los del paso 1)
+        val iframeUrls = LinkedHashSet<String>()
+
+        // 1. Iframe del servidor activo: .tab-content > .tab-pane (antes era div.tabpanel)
+        doc.select(".tab-pane iframe, div.tabpanel iframe").forEach { iframe ->
             val src = iframe.attr("src").ifEmpty { iframe.attr("data-src") }
             if (src.isNotBlank() && src.startsWith("http")) {
-                loadExtractor(fixUrl(src), data, subtitleCallback, callback)
+                iframeUrls.add(fixUrl(src))
             }
         }
 
-        // 2. Fallback: buscar CUALQUIER iframe en la página (por si cambian la estructura)
+        // 2. Fallback: buscar CUALQUIER otro iframe externo en la página (por si cambian la estructura)
         doc.select("iframe").forEach { iframe ->
             val src = iframe.attr("src").ifEmpty { iframe.attr("data-src") }
             if (src.isNotBlank() && src.startsWith("http") && !src.contains("underhentai.net")) {
-                loadExtractor(fixUrl(src), data, subtitleCallback, callback)
+                iframeUrls.add(fixUrl(src))
             }
         }
 
+        iframeUrls.forEach { loadExtractor(it, data, subtitleCallback, callback) }
+
         // 3. Fallback: scripts con URLs de video directas (mp4, m3u8)
+        val seenVideoUrls = HashSet<String>()
         doc.select("script").forEach { script ->
             val scriptData = script.data()
             val videoRegex = Regex("""(https?://[^'"]+\.(?:mp4|m3u8)[^'"]*)""")
             videoRegex.findAll(scriptData).forEach { match ->
                 val videoUrl = match.groupValues[1]
+                if (!seenVideoUrls.add(videoUrl)) return@forEach
                 callback(
                     newExtractorLink(
                         source = name,
