@@ -91,7 +91,9 @@ class UnderHentaiProvider : MainAPI() {
         val description = doc.selectFirst("div.row-desc p")?.text()?.trim()
         val genres = doc.select("ul.tags-list li a.label").map { it.text().trim() }
 
-        val episodes = ArrayList<Episode>()
+        // (número de episodio del header -> Episode) para ordenar al final;
+        // el número NO se setea en el Episode (ver comentario más abajo)
+        val episodes = ArrayList<Pair<Int, Episode>>()
 
         // Cada .ep-box = un episodio (Episode 01, Episode 02, etc.)
         val epBoxes = doc.select(".ep-box")
@@ -132,11 +134,15 @@ class UnderHentaiProvider : MainAPI() {
                 val finalName = "$epHeaderText [$subLabel]"
 
                 // Evitar duplicados por href
-                if (episodes.none { it.data == href }) {
+                if (episodes.none { it.second.data == href }) {
                     episodes.add(
-                        newEpisode(href) {
+                        epNum to newEpisode(href) {
                             this.name = finalName
-                            this.episode = epNum  // USAR epNum del header, NO epParam de URL
+                            // OJO: no setear this.episode. La UI de CloudStream arma un
+                            // ID por episodio con (número + temporada + DubStatus) y
+                            // descarta IDs repetidos: las variantes RAW/ENG/ESP del
+                            // mismo episodio colapsaban a la primera (solo se veía RAW).
+                            // Sin número, la UI asigna un índice único por posición.
                         }
                     )
                 }
@@ -145,7 +151,7 @@ class UnderHentaiProvider : MainAPI() {
 
         return newAnimeLoadResponse(title, url, TvType.Anime) {
             posterUrl = poster?.let { fixUrl(it) }
-            addEpisodes(DubStatus.Subbed, episodes.sortedBy { it.episode })
+            addEpisodes(DubStatus.Subbed, episodes.sortedBy { it.first }.map { it.second })
             plot = description
             tags = genres
         }
